@@ -1,9 +1,29 @@
-// Page logic: model loading, microphone / sample / file input, meters.
+// Page logic: language, model loading, microphone / file input, meters.
 import { createEngine } from './engine.js';
+import { STRINGS } from './i18n.js';
 const $ = id => document.getElementById(id);
 
-// An engine behind a worker-like interface (postMessage / onmessage / terminate). Engines share one
-// onnxruntime-web instance on the main thread; its runs are serialised, so models take turns.
+// ------------------------------------------------------------------ language
+// ?lang=fa or ?lang=en wins, then the last choice on this browser, then the browser's language.
+function pickLang() {
+  const q = new URLSearchParams(location.search).get('lang');
+  if (q in STRINGS) return q;
+  try { const s = localStorage.getItem('lang'); if (s in STRINGS) return s; } catch {}
+  return (navigator.languages || [navigator.language]).some(l => /^fa\b/i.test(l || '')) ? 'fa' : 'en';
+}
+let lang = pickLang();
+const FA_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
+// Numbers in the page's script: Persian digits and decimal separator in Farsi.
+const num = (v, d = 0) => { const s = typeof v === 'number' ? v.toFixed(d) : String(v); return lang === 'fa' ? s.replace(/\d/g, c => FA_DIGITS[c]).replace(/\./g, '٫') : s; };
+// A var given as [number, decimals] is formatted when drawn, so stored messages follow a language switch.
+const t = (k, vars) => (STRINGS[lang][k] ?? STRINGS.en[k] ?? k).replace(/\{(\w+)\}/g, (_, n) => { const v = vars?.[n]; return Array.isArray(v) ? num(...v) : v ?? ''; });
+// Latin labels (int8) isolated so they keep their place inside Persian text.
+const ltr = s => `\u2066${s}\u2069`;
+const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// ------------------------------------------------------------------ engine
+// The engine runs on the main thread (onnxruntime-web's threaded build hangs inside workers);
+// messages are delivered asynchronously so the UI code reads like a worker client.
 class Engine {
   constructor() {
     this.dead = false; this.onmessage = null;
@@ -13,199 +33,165 @@ class Engine {
   terminate() { this.e.handle({ type: 'dispose' }); this.dead = true; }
 }
 
-const MODELS = {
-  rizeh: {
-    name: 'Rizeh v1.5', blurb: '60M Zipformer2 RNN-T · 320 ms chunks · GPL-3.0',
-    variants: { int8: { label: 'int8', mb: 65 }, int4: { label: 'int4', mb: 44 } }, def: 'int8', on: true,
-  },
-};
-const SAMPLES = [
-  { file: 'samples/fleurs-1.wav', label: 'FLEURS clip 1 (13 s)', ref: 'پدیده کشند سرخ وقتی رخ می‌دهد که تراکم کارنیا برویس، نوعی جاندار دریایی تک‌سلولی که به‌صورت طبیعی پدید می‌آید، بالاتر از حد عادی باشد.' },
-  { file: 'samples/fleurs-2.wav', label: 'FLEURS clip 2 (10 s)', ref: 'توازن قدرت سیستمی بود که در آن دولت‌های اروپایی بدنبال برقراری حق حاکمیت در تمام دولت‌های اروپایی بودند.' },
-];
-
-const state = {}; // per model: { variant, enabled, worker, ready, ui, stats }
-let session = null; // { kind, fedSec, t0, stop() }
-let speed = 'rt';
-
-const fmtMs = v => (v < 10 ? v.toFixed(1) : Math.round(v)) + ' ms';
+const VARIANTS = { int8: 65, int4: 44 }; // MB fetched
 const isoOK = self.crossOriginIsolated === true;
 const cores = navigator.hardwareConcurrency || 2;
+const threads = isoOK ? Math.max(1, Math.min(4, cores)) : 1;
 
-// ------------------------------------------------------------------ UI build
-function buildModels() {
-  $('models').innerHTML = Object.entries(MODELS).map(([id, m]) => `
-    <div class="model" id="m-${id}">
-      <div class="pick"><span><b>${m.name}</b><small>${m.blurb}</small></span></div>
-      <div class="seg" role="group" aria-label="${m.name} precision">
-        ${Object.entries(m.variants).map(([v, d]) => `<button data-m="${id}" data-v="${v}" aria-pressed="${v === m.def}">${d.label} · ${d.mb} MB</button>`).join('')}
-      </div>
-      <div class="status" id="st-${id}">Not loaded</div>
-      <div class="bar" id="bar-${id}"><i></i></div>
-    </div>`).join('');
-  for (const id of Object.keys(MODELS)) state[id] = { variant: MODELS[id].def, enabled: MODELS[id].on };
-  $('models').addEventListener('click', e => {
-    const b = e.target.closest('button[data-m]'); if (!b) return;
-    const id = b.dataset.m; state[id].variant = b.dataset.v;
-    for (const x of b.parentElement.children) x.setAttribute('aria-pressed', x === b);
-  });
-  $('sample').innerHTML = SAMPLES.map((s, i) => `<option value="${i}">${s.label}</option>`).join('');
-  $('device').textContent = `This device: ${cores} CPU threads · ${isoOK ? 'multi-threaded inference available' : 'single-threaded (page is not cross-origin isolated)'} · ${self.isSecureContext ? 'secure context' : 'not HTTPS: microphone and model cache unavailable'}`;
+const m = { variant: 'int8', engine: null, ready: false, done: false, stats: null, loaded: null };
+let session = null; // { kind: 'mic'|'file'|'fast', fedSec, t0, ending, cleanup(), stopMic() }
+let speed = 'rt';
+// What the status line, progress bar and hint currently say, kept as keys so a language switch can redraw them.
+let status = { key: 'notLoaded' }, hint = { key: 'hintFirst' };
+
+// ------------------------------------------------------------------ rendering
+function renderStatus() {
+  const st = $('status'), bar = $('bar');
+  bar.style.display = status.pct != null ? 'block' : 'none';
+  if (status.pct != null) bar.firstElementChild.style.width = status.pct + '%';
+  if (status.key === 'ready') st.innerHTML = `<span class="good">${t('ready')}</span> · ${escapeHtml(t('readyDetail', status.vars))}`;
+  else if (status.key === 'error') st.innerHTML = `<span class="badc">${t('error')}</span> <bdi>${escapeHtml(status.msg)}</bdi>`;
+  else st.textContent = t(status.key, status.vars);
+}
+const setStatus = s => { status = s; renderStatus(); };
+
+function renderHint() { $('hint').textContent = t(hint.key, hint.vars); }
+function setHint(key, vars, flash) {
+  hint = { key, vars }; renderHint();
+  if (flash) { const h = $('hint'); h.classList.remove('flash'); void h.offsetWidth; h.classList.add('flash'); }
 }
 
-function buildResults() {
-  const active = Object.keys(MODELS).filter(id => state[id].worker);
-  $('results').innerHTML = active.map(id => `
-    <article class="card res" id="r-${id}">
-      <h3>${MODELS[id].name} <span id="rv-${id}"></span></h3>
-      <div class="tx" id="tx-${id}" data-empty="Transcript appears here as you speak."></div>
-      <div class="meters">
-        <div class="m"><small>Per chunk</small><b id="mc-${id}">–</b></div>
-        <div class="m"><small>p95 chunk</small><b id="mp-${id}">–</b></div>
-        <div class="m"><small>Real-time factor</small><b id="mr-${id}">–</b></div>
-        <div class="m"><small>Behind live</small><b id="ml-${id}">–</b></div>
-        <div class="m"><small>Audio done</small><b id="ma-${id}">–</b></div>
-        <div class="m"><small>Load</small><b id="mld-${id}">–</b></div>
-      </div>
-      <div class="ref" id="ref-${id}"></div>
-    </article>`).join('');
-  for (const id of active) {
-    $('rv-' + id).textContent = `${state[id].variant} · ${state[id].threads} thread${state[id].threads > 1 ? 's' : ''}`;
-    if (state[id].loadText) $('mld-' + id).textContent = state[id].loadText;
-  }
-}
+const fmtMs = v => `${num(v, v < 10 ? 1 : 0)} ${t('ms')}`;
+const fmtS = v => `${num(v, 1)} ${t('s')}`;
 
-// ------------------------------------------------------------------ workers
-function loadModels() {
-  const pick = Object.keys(MODELS).filter(id => state[id].enabled);
-  stopSession();
-  // one shared thread pool, fixed when the runtime first starts (models run one after the other)
-  const per = isoOK ? Math.max(1, Math.min(4, cores)) : 1;
-  for (const id of Object.keys(MODELS)) {
-    const s = state[id];
-    if (s.worker) { s.worker.terminate(); s.worker = null; s.ready = false; }
-    $('bar-' + id).style.display = 'none';
-    $('st-' + id).textContent = s.enabled ? 'Starting…' : 'Not loaded';
-    if (!s.enabled) continue;
-    s.threads = per; s.loadedVariant = s.variant; s.loadText = '';
-    const w = new Engine();
-    s.worker = w;
-    w.onmessage = ({ data }) => onWorker(id, data);
-    w.postMessage({ type: 'load', model: id, variant: s.variant, threads: per });
-  }
-  buildResults(); updateButtons();
-}
-
-function onWorker(id, d) {
-  const s = state[id], st = $('st-' + id), bar = $('bar-' + id);
-  if (d.type === 'progress') {
-    if (d.phase === 'init') { st.textContent = 'Preparing the model…'; bar.style.display = 'none'; return; }
-    bar.style.display = 'block';
-    const pct = d.total ? Math.min(100, d.loaded / d.total * 100) : 0;
-    bar.firstElementChild.style.width = pct + '%';
-    st.textContent = d.cached ? 'Loading from this browser…' : `Downloading ${(d.loaded / 1e6).toFixed(1)} of ${(d.total / 1e6).toFixed(0)} MB`;
-  } else if (d.type === 'ready') {
-    s.ready = true; bar.style.display = 'none';
-    s.loadText = `${((d.downloadMs + d.initMs) / 1000).toFixed(1)} s`;
-    st.innerHTML = `<span class="good">Ready</span> · fetched in ${(d.downloadMs / 1000).toFixed(1)} s, prepared in ${(d.initMs / 1000).toFixed(1)} s`;
-    const el = $('mld-' + id); if (el) el.textContent = s.loadText;
-    updateButtons();
-  } else if (d.type === 'error') {
-    st.innerHTML = `<span class="badc">Error:</span> ${escapeHtml(d.message)}`; bar.style.display = 'none';
-  } else if (d.type === 'text') {
-    const tx = $('tx-' + id); if (!tx) return;
-    tx.textContent = d.text; tx.scrollTop = tx.scrollHeight;
-    if (d.final) { s.done = true; maybeFinish(); }
-  } else if (d.type === 'stats') {
-    const k = s.stats; if (!k) return;
-    const per = d.ms / d.chunks;
-    for (let i = 0; i < d.chunks; i++) k.times.push(per);
-    k.ms += d.ms; k.chunks += d.chunks; k.processed = d.processedSec; k.chunkSec = d.chunkSec;
-    renderStats(id);
-  }
-}
-
-function renderStats(id) {
-  const k = state[id].stats; if (!k || !k.chunks || !$('mc-' + id)) return;
+function renderStats() {
+  const k = m.stats, r = $('mr'), l = $('ml');
+  $('mld').textContent = m.loaded != null ? fmtS(m.loaded) : '–';
+  if (!k || !k.chunks) return;
   const sorted = [...k.times].sort((a, b) => a - b), p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
   const rtf = k.ms / 1000 / (k.chunks * k.chunkSec);
   const fed = session ? session.fedSec : (k.fed ?? k.processed);
   const lag = Math.max(0, fed - k.processed - k.chunkSec); // one chunk of buffering is inherent
-  $('mc-' + id).textContent = fmtMs(k.ms / k.chunks);
-  $('mp-' + id).textContent = fmtMs(p95);
-  const r = $('mr-' + id); r.textContent = rtf.toFixed(2) + '×'; r.className = rtf < 0.5 ? 'good' : rtf < 1 ? 'warnc' : 'badc';
-  const l = $('ml-' + id);
-  if (session && session.kind !== 'fast') { l.textContent = lag.toFixed(1) + ' s'; l.className = lag < 0.5 ? 'good' : lag < 2 ? 'warnc' : 'badc'; }
-  else if (session) { l.textContent = 'n/a'; l.className = ''; }
-  $('ma-' + id).textContent = Math.min(k.processed, fed).toFixed(1) + ' s'; // excludes the end-of-speech padding
+  $('mc').textContent = fmtMs(k.ms / k.chunks);
+  $('mp').textContent = fmtMs(p95);
+  r.textContent = num(rtf, 2) + '×'; r.className = rtf < 0.5 ? 'good' : rtf < 1 ? 'warnc' : 'badc';
+  if (k.kind !== 'fast') { l.textContent = fmtS(lag); l.className = lag < 0.5 ? 'good' : lag < 2 ? 'warnc' : 'badc'; }
+  else { l.textContent = t('na'); l.className = ''; }
+  $('ma').textContent = fmtS(Math.min(k.processed, fed)); // excludes the end-of-speech padding
 }
 
-const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const readyModels = () => Object.keys(MODELS).filter(id => state[id].worker && state[id].ready);
+function renderResultHead() {
+  if (!m.engine) return;
+  $('rv').textContent = threads > 1 ? t('threadsInfo', { v: ltr(m.loadedVariant), n: num(threads) }) : t('threadsInfo1', { v: ltr(m.loadedVariant) });
+}
 
 function updateButtons() {
-  const any = readyModels().length > 0;
-  // Buttons stay tappable while no model is ready; tapping them explains what to do (needModel).
+  const ready = m.ready;
+  // Buttons stay tappable while the model is not ready; tapping them explains what to do (needModel).
   $('mic').disabled = !!(session && session.kind !== 'mic');
-  $('play').disabled = !!session;
-  $('file').disabled = !any || !!session;
+  $('file').disabled = !ready || !!session;
   $('fileLbl').setAttribute('aria-disabled', String(!!session));
   $('fileLbl').style.opacity = session ? .45 : 1;
-  for (const b of ['mic', 'play']) $(b).classList.toggle('waiting', !any && !session);
-  $('fileLbl').classList.toggle('waiting', !any && !session);
-  $('mic').textContent = session && session.kind === 'mic' ? 'Stop microphone' : 'Start microphone';
-  $('mic').classList.toggle('rec', !!(session && session.kind === 'mic'));
-  $('play').textContent = session && session.kind !== 'mic' ? 'Running…' : 'Run sample';
-  if (!any) $('hint').textContent = Object.values(state).some(s => s.worker) ? 'Loading the model… the buttons work once it says Ready. The first load downloads it once.' : 'First tap “Load model” above and wait until it says Ready.';
-  else if (!session) $('hint').textContent = 'Speak Persian into the microphone, or run a sample clip. Real-time mode shows whether this device keeps up; fast mode measures raw speed.';
+  for (const el of [$('mic'), $('fileLbl')]) el.classList.toggle('waiting', !ready && !session);
+  const rec = !!(session && session.kind === 'mic');
+  $('mic').textContent = t(rec ? 'micStop' : 'micStart');
+  $('mic').classList.toggle('rec', rec);
+  if (!ready) setHint(m.engine ? 'hintLoading' : 'hintFirst');
+  else if (!session && (hint.key === 'hintLoading' || hint.key === 'hintFirst')) setHint('hintReady');
 }
 
-// Returns true (and points at step 1) when no model is ready yet.
+// Static text: [data-i18n] elements, attributes, the model card, footer, device line.
+function applyLang() {
+  const root = document.documentElement;
+  root.lang = lang; root.dir = lang === 'fa' ? 'rtl' : 'ltr';
+  document.title = t('pageTitle');
+  for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
+  for (const el of document.querySelectorAll('[data-i18n-title]')) el.title = t(el.dataset.i18nTitle);
+  for (const el of document.querySelectorAll('[data-i18n-aria]')) el.setAttribute('aria-label', t(el.dataset.i18nAria));
+  $('footer').innerHTML = t('footer'); // trusted markup from i18n.js
+  $('langBtn').textContent = t('otherLang');
+  $('langBtn').lang = lang === 'fa' ? 'en' : 'fa';
+  for (const b of $('variants').children) b.textContent = `${ltr(b.dataset.v)} · ${t('mb', { n: num(VARIANTS[b.dataset.v]) })}`;
+  $('device').textContent = t('device', { n: num(cores), threads: t(isoOK ? 'multi' : 'single'), secure: t(self.isSecureContext ? 'secure' : 'insecure') });
+  $('tx').dataset.empty = t('txEmpty');
+  renderStatus(); renderHint(); renderStats(); renderResultHead(); updateButtons();
+}
+
+// ------------------------------------------------------------------ model
+function loadModel() {
+  stopSession();
+  if (m.engine) { m.engine.terminate(); m.engine = null; }
+  Object.assign(m, { ready: false, loadedVariant: m.variant, loaded: null, stats: null });
+  $('result').classList.remove('hidden');
+  $('tx').textContent = '';
+  for (const p of ['mc', 'mp', 'mr', 'ml', 'ma']) { $(p).textContent = '–'; $(p).className = ''; }
+  setStatus({ key: 'starting' });
+  const e = m.engine = new Engine();
+  e.onmessage = ({ data }) => { if (e === m.engine) onEngine(data); };
+  e.postMessage({ type: 'load', model: 'rizeh', variant: m.variant, threads });
+  renderResultHead(); renderStats(); updateButtons();
+}
+
+function onEngine(d) {
+  if (d.type === 'progress') {
+    if (d.phase === 'init') return setStatus({ key: 'preparing' });
+    const pct = d.total ? Math.min(100, d.loaded / d.total * 100) : 0;
+    setStatus(d.cached ? { key: 'fromCache', pct } : { key: 'downloading', pct, vars: { a: [d.loaded / 1e6, 1], b: [d.total / 1e6, 0] } });
+  } else if (d.type === 'ready') {
+    m.ready = true; m.loaded = (d.downloadMs + d.initMs) / 1000;
+    setStatus({ key: 'ready', vars: { a: [d.downloadMs / 1000, 1], b: [d.initMs / 1000, 1] } });
+    renderStats(); updateButtons();
+  } else if (d.type === 'error') {
+    setStatus({ key: 'error', msg: d.message });
+  } else if (d.type === 'text') {
+    const tx = $('tx'); tx.textContent = d.text; tx.scrollTop = tx.scrollHeight;
+    if (d.final) { m.done = true; maybeFinish(); }
+  } else if (d.type === 'stats') {
+    const k = m.stats; if (!k) return;
+    const per = d.ms / d.chunks;
+    for (let i = 0; i < d.chunks; i++) k.times.push(per);
+    k.ms += d.ms; k.chunks += d.chunks; k.processed = d.processedSec; k.chunkSec = d.chunkSec;
+    renderStats();
+  }
+}
+
+// Returns true (and points at step 1) when the model is not ready yet.
 function needModel() {
-  if (readyModels().length) return false;
-  const loading = Object.values(state).some(s => s.worker);
-  $('hint').textContent = loading
-    ? 'Still loading the model. Wait until step 1 says Ready, then tap again.'
-    : 'The model is not loaded yet. Tap “Load model” in step 1, wait for Ready, then tap again.';
-  $('hint').classList.remove('flash'); void $('hint').offsetWidth; $('hint').classList.add('flash');
-  if (!loading) { $('load').scrollIntoView({ behavior: 'smooth', block: 'center' }); $('load').focus({ preventScroll: true }); }
+  if (m.ready) return false;
+  setHint(m.engine ? 'hintStill' : 'hintNotLoaded', null, true);
+  if (!m.engine) { $('load').scrollIntoView({ behavior: 'smooth', block: 'center' }); $('load').focus({ preventScroll: true }); }
   return true;
 }
 
 // ------------------------------------------------------------------ sessions
-function beginSession(kind, refText) {
+function beginSession(kind) {
   session = { kind, fedSec: 0, t0: performance.now() };
-  for (const id of readyModels()) {
-    const s = state[id]; s.done = false; s.stats = { times: [], ms: 0, chunks: 0, processed: 0, chunkSec: 0.32 };
-    s.worker.postMessage({ type: 'reset' });
-    $('tx-' + id).textContent = '';
-    for (const p of ['mc', 'mp', 'mr', 'ml', 'ma']) { const e = $(`${p}-${id}`); e.textContent = '–'; e.className = ''; }
-    $('ref-' + id).textContent = refText ? 'متن مرجع: ' + refText : '';
-  }
+  m.done = false; m.stats = { kind, times: [], ms: 0, chunks: 0, processed: 0, chunkSec: 0.32 };
+  m.engine.postMessage({ type: 'reset' });
+  $('tx').textContent = '';
+  for (const p of ['mc', 'mp', 'mr', 'ml', 'ma']) { $(p).textContent = '–'; $(p).className = ''; }
   updateButtons();
 }
 function feed(samples) {
   if (!session) return;
   session.fedSec += samples.length / 16000;
-  for (const id of readyModels()) state[id].worker.postMessage({ type: 'audio', samples });
+  m.engine.postMessage({ type: 'audio', samples });
 }
 function endSession() {
   if (!session || session.ending) return;
   session.ending = true;
-  for (const id of readyModels()) state[id].worker.postMessage({ type: 'flush' });
-  $('hint').textContent = 'Finishing…';
+  m.engine.postMessage({ type: 'flush' });
+  setHint('finishing');
 }
 function maybeFinish() {
-  if (!session || !session.ending) return;
-  if (!readyModels().every(id => state[id].done)) return;
+  if (!session || !session.ending || !m.done) return;
   const wall = (performance.now() - session.t0) / 1000, kind = session.kind, fed = session.fedSec;
   session.cleanup && session.cleanup();
   session = null;
-  for (const id of readyModels()) { state[id].stats.fed = fed; renderStats(id); }
+  m.stats.fed = fed; renderStats();
   updateButtons();
-  $('hint').textContent = kind === 'fast'
-    ? `Done: ${fed.toFixed(1)} s of audio transcribed in ${wall.toFixed(1)} s by the model.`
-    : 'Done. Start again any time.';
+  if (kind === 'fast') setHint('doneFast', { a: [fed, 1], b: [wall, 1] });
+  else setHint('done');
 }
 function stopSession() { if (session) { session.cleanup && session.cleanup(); session = null; } }
 
@@ -235,8 +221,8 @@ async function startMic() {
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
-  } catch (e) {
-    $('hint').textContent = self.isSecureContext ? 'Microphone permission was refused.' : 'The microphone only works over HTTPS (or on localhost).';
+  } catch {
+    setHint(self.isSecureContext ? 'micRefused' : 'micHttps', null, true);
     if (ctx) ctx.close();
     return;
   }
@@ -247,13 +233,15 @@ async function startMic() {
   await ctx.audioWorklet.addModule(new URL('./mic-worklet.js', import.meta.url));
   const tap = new AudioWorkletNode(ctx, 'tap'), mute = ctx.createGain(); mute.gain.value = 0;
   src.connect(tap); tap.connect(mute); mute.connect(ctx.destination);
-  const rs = new Resampler(ctx.sampleRate);
-  beginSession('mic', '');
+  const rs = new Resampler(ctx.sampleRate), rate = ctx.sampleRate;
+  beginSession('mic');
   tap.port.onmessage = e => feed(rs.run(e.data));
-  session.cleanup = () => { tap.port.onmessage = null; stream.getTracks().forEach(t => t.stop()); ctx.close(); };
-  session.stopMic = () => { tap.port.onmessage = null; stream.getTracks().forEach(t => t.stop()); endSession(); };
-  $('hint').textContent = `Listening (${ctx.sampleRate === 16000 ? '16 kHz' : ctx.sampleRate + ' Hz, resampled'}). Speak Persian; press Stop when done.`;
-  updateButtons();
+  session.cleanup = () => { tap.port.onmessage = null; stream.getTracks().forEach(tr => tr.stop()); ctx.close(); };
+  session.stopMic = () => { tap.port.onmessage = null; stream.getTracks().forEach(tr => tr.stop()); endSession(); };
+  hint = { key: 'listening', vars: null };
+  // the rate is itself translated, so redraw it through a getter on each language switch
+  Object.defineProperty(hint, 'vars', { get: () => ({ rate: rate === 16000 ? t('rate16') : t('rateOther', { r: num(rate) }) }) });
+  renderHint(); updateButtons();
 }
 
 // decodeAudioData resamples to its context's rate, so decoding in a 16 kHz offline context gives
@@ -268,13 +256,13 @@ async function decode16k(buf) {
   return { pcm, audio };
 }
 
-async function runAudio(buf, refText, ctx) {
+async function runAudio(buf, ctx) {
   let dec;
-  try { dec = await decode16k(buf); } catch { $('hint').textContent = 'This browser could not decode that file.'; if (ctx) ctx.close(); return; }
+  try { dec = await decode16k(buf); } catch { setHint('decodeFail', null, true); if (ctx) ctx.close(); return; }
   const { pcm, audio } = dec;
   if (speed === 'fast') {
     if (ctx) ctx.close();
-    beginSession('fast', refText);
+    beginSession('fast');
     for (let i = 0; i < pcm.length; i += 16000) feed(pcm.slice(i, i + 16000));
     endSession();
     return;
@@ -285,7 +273,7 @@ async function runAudio(buf, refText, ctx) {
     await ctx.resume().catch(() => {});
     src = ctx.createBufferSource(); src.buffer = audio; src.connect(ctx.destination); src.start();
   }
-  beginSession('file', refText);
+  beginSession('file');
   const t0 = performance.now();
   let sent = 0;
   const timer = setInterval(() => {
@@ -294,30 +282,35 @@ async function runAudio(buf, refText, ctx) {
     if (sent >= pcm.length) { clearInterval(timer); endSession(); }
   }, 100);
   session.cleanup = () => { clearInterval(timer); try { src && src.stop(); } catch {} if (ctx) ctx.close(); };
-  $('hint').textContent = 'Playing and transcribing in real time…';
+  setHint('playing');
 }
 
 // ------------------------------------------------------------------ events
-buildModels(); updateButtons();
-$('load').onclick = loadModels;
+$('variants').addEventListener('click', e => {
+  const b = e.target.closest('button[data-v]'); if (!b) return;
+  m.variant = b.dataset.v;
+  for (const x of $('variants').children) x.setAttribute('aria-pressed', x === b);
+});
+$('langBtn').onclick = () => {
+  lang = lang === 'fa' ? 'en' : 'fa';
+  try { localStorage.setItem('lang', lang); } catch {}
+  const u = new URL(location.href); if (u.searchParams.has('lang')) { u.searchParams.set('lang', lang); history.replaceState(null, '', u); }
+  applyLang();
+};
+$('load').onclick = loadModel;
 $('clear').onclick = async () => {
-  try { await caches.delete('shenava-models-v1'); $('hint').textContent = 'Downloaded model files were removed from this browser.'; }
-  catch { $('hint').textContent = 'This browser has no model cache to clear.'; }
+  try { await caches.delete('shenava-models-v1'); setHint('cleared'); }
+  catch { setHint('noCache'); }
 };
 $('mic').onclick = () => { if (session && session.kind === 'mic') session.stopMic(); else if (!session && !needModel()) startMic(); };
 $('fileLbl').addEventListener('click', e => { if (!session && needModel()) e.preventDefault(); });
-$('play').onclick = async () => {
-  if (needModel()) return;
-  const s = SAMPLES[+$('sample').value], ctx = speed === 'rt' ? newContext() : null;
-  const buf = await (await fetch(s.file)).arrayBuffer();
-  runAudio(buf, s.ref, ctx);
-};
 $('file').onchange = async e => {
   const f = e.target.files[0], ctx = speed === 'rt' ? newContext() : null; e.target.value = '';
-  if (f) runAudio(await f.arrayBuffer(), '', ctx); else if (ctx) ctx.close();
+  if (f) runAudio(await f.arrayBuffer(), ctx); else if (ctx) ctx.close();
 };
 $('speed').onclick = e => {
   const b = e.target.closest('button'); if (!b) return; speed = b.dataset.v;
   for (const x of $('speed').children) x.setAttribute('aria-pressed', x === b);
 };
-setInterval(() => { if (session) for (const id of readyModels()) renderStats(id); }, 500);
+setInterval(() => { if (session) renderStats(); }, 500);
+applyLang();

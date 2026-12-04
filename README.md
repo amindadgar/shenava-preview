@@ -1,14 +1,17 @@
 # Shenava Rizeh v1.5 · live test
 
 A static web page that runs **Shenava Rizeh v1.5** as a live streaming Persian speech recogniser
-inside the browser, on the microphone, two sample clips or any audio file. Nothing is sent to a
-server: the model downloads once from Hugging Face and stays in the browser's cache, and all audio
+inside the browser, on the microphone or any audio file. Nothing is sent to a server: the model downloads once from Hugging Face and stays in the browser's cache, and all audio
 is processed on the device that has the page open.
 
 | Precision | Files fetched from `Reza2kn/Shenava-Rizeh-v1.5-sherpa-onnx` | Size |
 |---|---|---|
 | int8 | `streaming/encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt` | 65 MB |
 | int4 | `streaming/encoder.int4.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt` | 44 MB |
+
+The page is in English and Persian: the button in the header switches, the choice is remembered,
+and Persian browsers start in Persian. `?lang=fa` or `?lang=en` in the address picks one directly.
+All strings are in `i18n.js`.
 
 Pipeline: kaldi fbank (`dsp.js`) → cache-aware Zipformer2 encoder, 320 ms per step → greedy RNN-T
 with the English token block masked (`engine.js`). No language model.
@@ -55,7 +58,7 @@ is its own source). `vercel.json` does the same job for Vercel, where no service
 
 ## Meters
 
-- **Per chunk / p95 chunk**: compute time for one 320 ms encoder step, including decoding.
+- **Per chunk / slowest 5% of chunks**: compute time for one 320 ms encoder step, including decoding.
 - **Real-time factor**: compute time ÷ audio time. Under 1 keeps up; under 0.5 is comfortable.
 - **Behind live**: in real-time modes, how much audio is waiting beyond the one chunk being
   buffered. If it grows, the device cannot keep up.
@@ -64,7 +67,7 @@ is its own source). `vercel.json` does the same job for Vercel, where no service
 
 Against a Python onnxruntime reference (`tools/ref.py`; run
 `uv run --with onnxruntime --with numpy --with soundfile python tools/ref.py <models dir> <wav>`)
-on the two FLEURS clips: int8 transcripts and features match exactly (features to about 3e-6);
+on two FLEURS test clips: int8 transcripts and features match exactly (features to about 3e-6);
 int4 differs by one final period. int8 also reproduces the model author's reference tokens (57/57).
 On an 8-thread Mac with 4 threads: about 20 ms per 320 ms chunk (real-time factor 0.07).
 
@@ -74,4 +77,4 @@ On an 8-thread Mac with 4 threads: about 20 ms per 320 ms chunk (real-time facto
   setup when started inside a Web Worker (its own proxy worker too), but starts reliably on the
   main thread; 4 threads run the encoder about 2.3× faster than 1. Audio capture runs on the audio
   thread, so it is unaffected.
-- Sample clips: FLEURS (Google, CC BY 4.0). Rizeh v1.5: GPL-3.0.
+- Rizeh v1.5: GPL-3.0.
