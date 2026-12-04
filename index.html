@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shenava Rizeh streaming</title>
+<script>
+// Without COOP/COEP headers from the host (e.g. GitHub Pages), install coi-sw.js, which adds them,
+// then reload once so the page comes back cross-origin isolated and can use several CPU threads.
+if (!self.crossOriginIsolated && self.isSecureContext && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('coi-sw.js').then(reg => {
+    const reloadOnce = () => {
+      try { if (sessionStorage.getItem('coi-reloaded')) return; sessionStorage.setItem('coi-reloaded', '1'); } catch {}
+      location.reload();
+    };
+    if (navigator.serviceWorker.controller) return; // controlled but still not isolated: give up, run single-threaded
+    if (reg.active) reloadOnce();
+    else (reg.installing || reg.waiting)?.addEventListener('statechange', e => { if (e.target.state === 'activated') reloadOnce(); });
+  }).catch(() => {});
+}
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
+<link rel="stylesheet" crossorigin="anonymous" href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600&family=Inter:wght@400;500;600;700&display=swap">
+<style>
+/*
+VOICE: a precise lab instrument; calm, exact, no decoration.
+IDEA: an audio test bench: two meters side by side reading the same signal.
+PICTURE: the live transcripts themselves, large, with their meters underneath.
+COLOUR and TYPE: cobalt title strip, white panels, pale blue zones; Inter for UI, Vazirmatn for Persian.
+LAYOUT: controls stacked in one column; result panels side by side above 860px, stacked below.
+*/
+:root{color-scheme:light dark;--bg:light-dark(#f4f6fd,#0a0d18);--panel:light-dark(#fff,#121828);--ink:light-dark(#0d1324,#e8ecf8);--mute:light-dark(#5a6378,#98a2bb);--line:light-dark(#dfe4f2,#232c44);--blue:#1240e0;--zone:light-dark(#eef2ff,#16203a);--ok:light-dark(#0b7a43,#4fd18b);--warn:light-dark(#b25b00,#ffb44d);--bad:light-dark(#c0262d,#ff6b70)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+header{background:var(--blue);color:#fff;padding:18px max(4vw,16px) 16px}
+header h1{margin:0;font-size:clamp(22px,3.4vw,30px);line-height:1.1;font-weight:700;letter-spacing:-.01em}
+header p{margin:6px 0 0;opacity:.88;font-size:14px;max-width:70ch}
+main{max-width:1240px;margin:0 auto;padding:18px max(4vw,16px) 40px;display:grid;gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+h2{margin:0 0 12px;font-size:16px;font-weight:600}
+.models{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+.model{border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--zone)}
+.model .pick{display:flex;gap:10px;align-items:flex-start}
+.model input[type=checkbox]{width:20px;height:20px;margin:2px 0 0;accent-color:var(--blue);flex:none}
+.model b{display:block;font-size:15px}.model small{color:var(--mute);display:block;font-size:13px}
+.seg{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.seg button{flex:1 1 0;min-height:40px;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:8px;font:inherit;font-size:13px;cursor:pointer;padding:4px 8px}
+.seg button[aria-pressed=true]{border-color:var(--blue);box-shadow:inset 0 0 0 1px var(--blue);font-weight:600}
+.status{margin-top:10px;font-size:13px;color:var(--mute);min-height:20px}
+.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:6px;display:none}.bar i{display:block;height:100%;width:0;background:var(--blue);transition:width .2s}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.btn{min-height:44px;padding:0 18px;border-radius:10px;border:1px solid var(--blue);background:var(--blue);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+.btn.alt{background:var(--panel);color:var(--blue)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.rec{background:var(--bad);border-color:var(--bad)}
+.btn:focus-visible,.seg button:focus-visible,select:focus-visible{outline:3px solid color-mix(in srgb,var(--blue) 45%,transparent);outline-offset:2px}
+select{min-height:44px;font:inherit;font-size:16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 10px;max-width:100%}
+.sub{color:var(--mute);font-size:13px;margin:10px 0 0}
+.results{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr))}
+.res h3{margin:0;font-size:15px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.res h3 span{color:var(--mute);font-weight:400;font-size:13px}
+.tx{font-family:Vazirmatn,Tahoma,sans-serif;direction:rtl;text-align:right;font-size:clamp(19px,2.3vw,23px);line-height:1.75;min-height:150px;max-height:46vh;overflow-y:auto;margin:12px 0;padding:12px 14px;border-radius:10px;background:var(--zone);white-space:pre-wrap;overflow-wrap:anywhere}
+.tx:empty::before{content:attr(data-empty);color:var(--mute);font-family:Inter,system-ui,sans-serif;font-size:14px;direction:ltr;display:block;text-align:left}
+.meters{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}
+.m{border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.m small{display:block;color:var(--mute);font-size:12px}.m b{font-size:17px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.good{color:var(--ok)}.warnc{color:var(--warn)}.badc{color:var(--bad)}
+.ref{font-family:Vazirmatn,Tahoma,sans-serif;direction:rtl;text-align:right;color:var(--mute);font-size:15px;border-top:1px dashed var(--line);padding-top:10px;margin-top:4px}
+.ref:empty{display:none}
+.device{font-size:13px;color:var(--mute)}
+footer{color:var(--mute);font-size:13px;max-width:1240px;margin:0 auto;padding:0 max(4vw,16px) 40px}
+footer a{color:inherit}
+.waiting{opacity:.55}
+.flash{color:var(--ink);font-weight:600;animation:flash 1.2s ease-out}
+@keyframes flash{0%{background:color-mix(in srgb,var(--blue) 22%,transparent)}100%{background:transparent}}
+.hidden{display:none!important}
+@media(prefers-reduced-motion:reduce){.bar i{transition:none}.flash{animation:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Shenava Rizeh v1.5 · live test</h1>
+  <p>Live Persian speech recognition, run entirely on this device. Try it on the microphone, a sample clip or your own file, and see whether this device keeps up.</p>
+</header>
+<main>
+  <section class="card" aria-labelledby="h-models">
+    <h2 id="h-models">1 · Load the model</h2>
+    <div class="models" id="models"></div>
+    <div class="row" style="margin-top:14px">
+      <button class="btn" id="load">Load model</button>
+      <button class="btn alt" id="clear" title="Delete downloaded model files from this browser">Clear downloaded model</button>
+    </div>
+    <p class="device" id="device"></p>
+  </section>
+
+  <section class="card" aria-labelledby="h-audio">
+    <h2 id="h-audio">2 · Feed audio</h2>
+    <div class="row">
+      <button class="btn" id="mic" disabled>Start microphone</button>
+      <select id="sample" aria-label="Sample clip"></select>
+      <button class="btn alt" id="play" disabled>Run sample</button>
+      <label class="btn alt" id="fileLbl" style="display:inline-flex;align-items:center" aria-disabled="true">Choose audio file<input type="file" id="file" accept="audio/*,video/*" class="hidden" disabled></label>
+    </div>
+    <div class="seg" id="speed" role="group" aria-label="File speed" style="max-width:520px">
+      <button aria-pressed="true" data-v="rt">Real-time (plays the audio)</button>
+      <button aria-pressed="false" data-v="fast">As fast as possible</button>
+    </div>
+    <p class="sub" id="hint">Load at least one model first.</p>
+  </section>
+
+  <section class="results" id="results"></section>
+</main>
+<footer>
+  <p>Model: <a href="https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.5-sherpa-onnx">Shenava Rizeh v1.5</a> by Reza2kn (60M Zipformer2 RNN-T, 320 ms chunks, GPL-3.0). The files download from Hugging Face once and are then kept in this browser. Greedy decoding, no language model. Sample clips: <a href="https://huggingface.co/datasets/google/fleurs">FLEURS</a> (Google, CC BY 4.0). The microphone needs HTTPS (or localhost).</p>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>
