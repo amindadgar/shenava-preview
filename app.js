@@ -96,6 +96,8 @@ function updateButtons() {
   const rec = !!(session && session.kind === 'mic');
   $('mic').textContent = t(rec ? 'micStop' : 'micStart');
   $('mic').classList.toggle('rec', rec);
+  // The transcript can be cleared once a recording or file has finished, until the next one starts.
+  $('clearTx').disabled = !!session || !$('tx').textContent;
   if (!ready) setHint(m.engine ? 'hintLoading' : 'hintFirst');
   else if (!session && (hint.key === 'hintLoading' || hint.key === 'hintFirst')) setHint('hintReady');
 }
@@ -301,6 +303,14 @@ $('load').onclick = loadModel;
 $('clear').onclick = async () => {
   try { await caches.delete('shenava-models-v1'); setHint('cleared'); }
   catch { setHint('noCache'); }
+};
+// Empties the transcript box only: the model, its cache, the meters and the settings are untouched.
+$('clearTx').onclick = () => {
+  if (session) return;
+  $('tx').textContent = '';
+  updateButtons();
+  setHint('txCleared');
+  $('mic').focus({ preventScroll: true }); // the button just disabled itself; keep focus on the page
 };
 $('mic').onclick = () => { if (session && session.kind === 'mic') session.stopMic(); else if (!session && !needModel()) startMic(); };
 $('fileLbl').addEventListener('click', e => { if (!session && needModel()) e.preventDefault(); });
