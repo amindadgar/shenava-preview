@@ -71,6 +71,7 @@ select{min-height:44px;font:inherit;font-size:16px;border-radius:10px;border:1px
 .tx:empty::before{content:attr(data-empty);color:var(--mute);font-family:Inter,system-ui,sans-serif;font-size:14px;display:block}
 :root[lang=en] .tx:empty::before{direction:ltr;text-align:left}
 :root[lang=fa] .tx:empty::before{font-family:inherit}
+.txbar{margin:0 0 12px}
 .meters{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}
 .m{border:1px solid var(--line);border-radius:8px;padding:8px 10px}
 .m small{display:block;color:var(--mute);font-size:12px}.m b{font-size:17px;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -128,6 +129,9 @@ footer a{color:inherit}footer bdi{white-space:nowrap}
   <article class="card res hidden" id="result" aria-live="off">
     <h3><span data-i18n="modelName" style="color:inherit;font-weight:600;font-size:15px"></span> <span id="rv"></span></h3>
     <div class="tx" id="tx" lang="fa" dir="rtl"></div>
+    <div class="row txbar">
+      <button class="btn alt" id="clearTx" type="button" data-i18n="clearTx" data-i18n-title="clearTxTitle" disabled></button>
+    </div>
     <div class="meters">
       <div class="m"><small data-i18n="mChunk"></small><b id="mc">–</b></div>
       <div class="m"><small data-i18n="mP95"></small><b id="mp">–</b></div>
